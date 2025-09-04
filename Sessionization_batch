@@ -1,0 +1,98 @@
+-- Spark SQL / ANSI SQL-style batch sessionization
+-- Rules:
+--   1) New session if inactivity gap > 30 minutes per uuid
+--   2) Additionally, split sessions so no session exceeds 120 minutes continuous activity
+-- Inputs:
+--   Table or view 'events' with columns: uuid (STRING), event_timestamp (STRING|BIGINT)
+--   event_timestamp can be epoch seconds or milliseconds. We normalize to TIMESTAMP.
+-- Output columns:
+--   uuid, session_id, start_time, end_time
+df.createOrReplaceTempView("events")
+spark.sql("""
+WITH base AS (
+  SELECT
+    uuid,
+    event_timestamp
+  FROM events
+),
+with_time AS (
+  SELECT
+    uuid,
+    to_timestamp(from_unixtime(event_timestamp)) AS event_time
+  FROM base
+),
+ordered AS (
+  SELECT
+    uuid,
+    event_time,
+    LAG(event_time) OVER (PARTITION BY uuid ORDER BY event_time) AS prev_time
+  FROM with_time
+),
+gaps AS (
+  SELECT
+    uuid,
+    event_time,
+    prev_time,
+    (unix_timestamp(event_time) - unix_timestamp(prev_time)) / 60.0 AS gap_minutes,
+    CASE WHEN prev_time IS NULL OR (unix_timestamp(event_time) - unix_timestamp(prev_time)) / 60.0 > 30.0 THEN 1 ELSE 0 END AS new1
+  FROM ordered
+),
+first_pass AS (
+  SELECT
+    uuid,
+    event_time,
+    SUM(new1) OVER (PARTITION BY uuid ORDER BY event_time ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS session_idx1
+  FROM gaps
+),
+cap_pre AS (
+  SELECT
+    uuid,
+    event_time,
+    session_idx1,
+    MIN(event_time) OVER (PARTITION BY uuid, session_idx1) AS session_start1
+  FROM first_pass
+),
+cap_check AS (
+  SELECT
+    uuid,
+    event_time,
+    session_idx1,
+    session_start1,
+    (unix_timestamp(event_time) - unix_timestamp(session_start1)) / 60.0 AS minutes_since_start,
+    CASE WHEN (unix_timestamp(event_time) - unix_timestamp(session_start1)) / 60.0 > 120.0 THEN 1 ELSE 0 END AS new2
+  FROM cap_pre
+),
+second_pass AS (
+  SELECT
+    uuid,
+    event_time,
+    session_idx1,
+    SUM(new2) OVER (PARTITION BY uuid, session_idx1 ORDER BY event_time ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sub_idx
+  FROM cap_check
+),
+final_keys AS (
+  SELECT
+    uuid,
+    event_time,
+    CONCAT(CAST(session_idx1 AS STRING), '_', CAST(sub_idx AS STRING)) AS session_key
+  FROM second_pass
+),
+sessions AS (
+  SELECT
+    uuid,
+    session_key,
+    MIN(event_time) AS start_time,
+    MAX(event_time) AS end_time
+  FROM final_keys
+  GROUP BY uuid, session_key
+)
+SELECT
+  uuid,
+  CONCAT(uuid, '_', session_key) AS session_id,
+  start_time,
+  end_time
+FROM sessions
+"""
+)
+
+
